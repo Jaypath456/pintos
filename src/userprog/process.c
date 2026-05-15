@@ -17,6 +17,7 @@
 #include "threads/palloc.h"
 #include "threads/thread.h"
 #include "threads/vaddr.h"
+#include "threads/malloc.h"
 
 static thread_func start_process NO_RETURN;
 static bool load (const char *cmdline, void (**eip) (void), void **esp);
@@ -29,6 +30,9 @@ tid_t
 process_execute (const char *file_name) 
 {
   char *fn_copy;
+  char *fn_copy2;
+  char *save_ptr;
+  char *prog_name;
   tid_t tid;
 
   /* Make a copy of FILE_NAME.
@@ -36,12 +40,28 @@ process_execute (const char *file_name)
   fn_copy = palloc_get_page (0);
   if (fn_copy == NULL)
     return TID_ERROR;
+
+  fn_copy2 = palloc_get_page (0);
+  if (fn_copy2 == NULL)
+    {
+      palloc_free_page (fn_copy);
+      return TID_ERROR;
+    }
+
   strlcpy (fn_copy, file_name, PGSIZE);
+  strlcpy (fn_copy2, file_name, PGSIZE);
+
+  /* Extract just the program name for the thread name. */
+  prog_name = strtok_r (fn_copy2, " ", &save_ptr);
 
   /* Create a new thread to execute FILE_NAME. */
-  tid = thread_create (file_name, PRI_DEFAULT, start_process, fn_copy);
+  tid = thread_create (prog_name, PRI_DEFAULT, start_process, fn_copy);
+
+  palloc_free_page (fn_copy2);
+
   if (tid == TID_ERROR)
-    palloc_free_page (fn_copy); 
+    palloc_free_page (fn_copy);
+
   return tid;
 }
 
@@ -76,18 +96,17 @@ start_process (void *file_name_)
   NOT_REACHED ();
 }
 
-/* Waits for thread TID to die and returns its exit status.  If
-   it was terminated by the kernel (i.e. killed due to an
-   exception), returns -1.  If TID is invalid or if it was not a
-   child of the calling process, or if process_wait() has already
-   been successfully called for the given TID, returns -1
-   immediately, without waiting.
-
-   This function will be implemented in problem 2-2.  For now, it
-   does nothing. */
+/* Waits for thread TID to die and returns its exit status.
+   For now, loop forever so that the initial process is not
+   killed before child processes get to run.  We will implement
+   a real wait in the next commit. */
 int
 process_wait (tid_t child_tid UNUSED) 
 {
+  /* Temporary: spin forever so Pintos doesn't shut down early.
+     Real wait/exit synchronization will be added later. */
+  while (1)
+    ;
   return -1;
 }
 
@@ -97,6 +116,9 @@ process_exit (void)
 {
   struct thread *cur = thread_current ();
   uint32_t *pd;
+
+  /* Print termination message as required by the spec. */
+  printf ("%s: exit(%d)\n", cur->name, cur->exit_status);
 
   /* Destroy the current process's page directory and switch back
      to the kernel-only page directory. */
@@ -131,7 +153,8 @@ process_activate (void)
      interrupts. */
   tss_update ();
 }
-
+
+
 /* We load ELF binaries.  The following definitions are taken
    from the ELF specification, [ELF1], more-or-less verbatim.  */
 
@@ -195,11 +218,12 @@ struct Elf32_Phdr
 #define PF_W 2          /* Writable. */
 #define PF_R 4          /* Readable. */
 
-static bool setup_stack (void **esp);
+static bool setup_stack (void **esp, const char *file_name);
 static bool validate_segment (const struct Elf32_Phdr *, struct file *);
 static bool load_segment (struct file *file, off_t ofs, uint8_t *upage,
                           uint32_t read_bytes, uint32_t zero_bytes,
                           bool writable);
+static bool install_page (void *upage, void *kpage, bool writable);
 
 /* Loads an ELF executable from FILE_NAME into the current thread.
    Stores the executable's entry point into *EIP
@@ -215,6 +239,14 @@ load (const char *file_name, void (**eip) (void), void **esp)
   bool success = false;
   int i;
 
+  char *cmd_copy = palloc_get_page (0);
+  if (cmd_copy == NULL)
+    return false;
+  strlcpy (cmd_copy, file_name, PGSIZE);
+
+  char *save_ptr;
+  char *prog = strtok_r (cmd_copy, " ", &save_ptr);
+
   /* Allocate and activate page directory. */
   t->pagedir = pagedir_create ();
   if (t->pagedir == NULL) 
@@ -222,10 +254,10 @@ load (const char *file_name, void (**eip) (void), void **esp)
   process_activate ();
 
   /* Open executable file. */
-  file = filesys_open (file_name);
+  file = filesys_open (prog);
   if (file == NULL) 
     {
-      printf ("load: %s: open failed\n", file_name);
+      printf ("load: %s: open failed\n", prog);
       goto done; 
     }
 
@@ -301,8 +333,8 @@ load (const char *file_name, void (**eip) (void), void **esp)
         }
     }
 
-  /* Set up stack. */
-  if (!setup_stack (esp))
+  /* Set up stack with argument passing. */
+  if (!setup_stack (esp, file_name))
     goto done;
 
   /* Start address. */
@@ -311,14 +343,14 @@ load (const char *file_name, void (**eip) (void), void **esp)
   success = true;
 
  done:
+  palloc_free_page (cmd_copy);
   /* We arrive here whether the load is successful or not. */
-  file_close (file);
+  if (!success && file != NULL)
+    file_close (file);
   return success;
 }
-
-/* load() helpers. */
 
-static bool install_page (void *upage, void *kpage, bool writable);
+/* load() helpers. */
 
 /* Checks whether PHDR describes a valid, loadable segment in
    FILE and returns true if so, false otherwise. */
@@ -427,21 +459,91 @@ load_segment (struct file *file, off_t ofs, uint8_t *upage,
 /* Create a minimal stack by mapping a zeroed page at the top of
    user virtual memory. */
 static bool
-setup_stack (void **esp) 
+setup_stack (void **esp, const char *file_name)
 {
   uint8_t *kpage;
   bool success = false;
 
   kpage = palloc_get_page (PAL_USER | PAL_ZERO);
-  if (kpage != NULL) 
+  if (kpage == NULL)
+    return false;
+
+  success = install_page (((uint8_t *) PHYS_BASE) - PGSIZE, kpage, true);
+  if (!success)
     {
-      success = install_page (((uint8_t *) PHYS_BASE) - PGSIZE, kpage, true);
-      if (success)
-        *esp = PHYS_BASE;
-      else
-        palloc_free_page (kpage);
+      palloc_free_page (kpage);
+      return false;
     }
-  return success;
+
+  char *cmd = palloc_get_page (0);
+  if (cmd == NULL)
+    return false;
+  strlcpy (cmd, file_name, PGSIZE);
+
+  char *token, *save_ptr;
+  int argc = 0;
+  char *tmp = palloc_get_page (0);
+  if (tmp == NULL)
+    {
+      palloc_free_page (cmd);
+      return false;
+    }
+  strlcpy (tmp, cmd, PGSIZE);
+  for (token = strtok_r (tmp, " ", &save_ptr);
+       token != NULL;
+       token = strtok_r (NULL, " ", &save_ptr))
+    argc++;
+  palloc_free_page (tmp);
+
+  char **argv = malloc ((argc + 1) * sizeof (char *));
+  if (argv == NULL)
+    {
+      palloc_free_page (cmd);
+      return false;
+    }
+
+  *esp = PHYS_BASE;
+
+
+  int i = 0;
+  for (token = strtok_r (cmd, " ", &save_ptr);
+       token != NULL;
+       token = strtok_r (NULL, " ", &save_ptr))
+    {
+      size_t len = strlen (token) + 1;
+      *esp -= len;
+      memcpy (*esp, token, len);
+      argv[i++] = *esp;
+    }
+  argv[argc] = NULL;
+
+
+  *esp = (void *) ((uintptr_t) *esp & ~3);
+
+
+  *esp -= sizeof (char *);
+  *(char **) *esp = NULL;
+
+  for (i = argc - 1; i >= 0; i--)
+    {
+      *esp -= sizeof (char *);
+      *(char **) *esp = argv[i];
+    }
+
+
+  char **argv_start = *esp;
+  *esp -= sizeof (char **);
+  *(char ***) *esp = argv_start;
+
+  *esp -= sizeof (int);
+  *(int *) *esp = argc;
+
+  *esp -= sizeof (void *);
+  *(void **) *esp = NULL;   /* fake return address */
+
+  free (argv);
+  palloc_free_page (cmd);
+  return true;
 }
 
 /* Adds a mapping from user virtual address UPAGE to kernel
