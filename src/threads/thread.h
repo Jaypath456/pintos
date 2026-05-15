@@ -27,17 +27,18 @@ typedef int tid_t;
 #define PRI_DEFAULT 31                  /* Default priority. */
 #define PRI_MAX 63                      /* Highest priority. */
 
+/* Max open files per process. */
 #define MAX_OPEN_FILES 128
 
 struct child_info
+/*storing status of child process so the parent can access after it finishes */
   {
-    tid_t tid;                  
+    struct list_elem elem;     
     int exit_status;            
-    bool has_exited;            
-    struct semaphore wait_sema; 
-    struct list_elem elem;
+    tid_t tid;                  
+    struct semaphore wait_sema; /* semaphore so the parent can wait for child to exit */
+    bool has_exited;            /* Tracking flag of the exit state */
   };
-
 
 
 /* A kernel thread or user process.
@@ -110,19 +111,18 @@ struct thread
     struct list_elem elem;              /* List element. */
 
 #ifdef USERPROG
-    /* Owned by userprog/process.c. */
-    uint32_t *pagedir;                  /* Page directory. */
     int exit_status;
+    uint32_t *pagedir;
 
-    struct child_info *my_info;
+    struct list children; struct child_info *my_info;
 
-    struct list children;
-
-    struct file *fd_table[MAX_OPEN_FILES];
     int next_fd;
     struct file *exec_file;
-    struct semaphore load_sema;
+
+    struct file *fd_table[MAX_OPEN_FILES];
+
     bool load_success;
+    struct semaphore load_sema;
 #endif
 
     /* Owned by thread.c. */
@@ -166,3 +166,4 @@ int thread_get_recent_cpu (void);
 int thread_get_load_avg (void);
 
 #endif /* threads/thread.h */
+

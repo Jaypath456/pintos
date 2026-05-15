@@ -43,7 +43,7 @@ process_execute (const char *file_name)
   if (fn_copy == NULL)
     return TID_ERROR;
 
-  /* Create a new thread to execute FILE_NAME. */
+  /* Create a new thread to execute file_name. */
   fn_copy2 = palloc_get_page (0);
   if (fn_copy2 == NULL)
     {
@@ -53,10 +53,9 @@ process_execute (const char *file_name)
 
   strlcpy (fn_copy, file_name, PGSIZE);
   strlcpy (fn_copy2, file_name, PGSIZE);
-
   prog_name = strtok_r (fn_copy2, " ", &save_ptr);
 
-  /* Allocate child_info before spawning so the child can find it. */
+/* here we store the child info so parent can wait later */
   info = malloc (sizeof (struct child_info));
   if (info == NULL)
     {
@@ -65,7 +64,7 @@ process_execute (const char *file_name)
       return TID_ERROR;
     }
   info->exit_status = -1;
-  info->has_exited = false;
+  info->has_exited = false;  
   sema_init (&info->wait_sema, 0);
 
   /* Create a new thread to execute FILE_NAME. */
@@ -80,10 +79,8 @@ process_execute (const char *file_name)
       return TID_ERROR;
     }
 
-  /* Register child and hand the info struct to the child thread. */
   info->tid = tid;
   list_push_back (&cur->children, &info->elem);
-
   struct thread *child = NULL;
   struct list_elem *e;
   enum intr_level old_level = intr_disable ();
@@ -102,10 +99,9 @@ process_execute (const char *file_name)
     child->my_info = info;
   intr_set_level (old_level);
 
-  /* Wait until child signals load successfully */
-  sema_down (&cur->load_sema);
+  sema_down (&thread_current ()->load_sema);        /* wait until child finishes loading */
 
-  if (!cur->load_success)
+  if (!thread_current ()->load_success)
     return TID_ERROR;
 
   return tid;
@@ -131,7 +127,6 @@ start_process (void *file_name_)
   /* If load failed, quit. */
   palloc_free_page (file_name);
 
-  /* Signal parent with load result by walking all_list to find it. */
   {
     struct list_elem *e;
     enum intr_level old = intr_disable ();
@@ -140,7 +135,7 @@ start_process (void *file_name_)
          e = list_next (e))
       {
         struct thread *t = list_entry (e, struct thread, allelem);
-        /* Check if this thread is the parent of cur. */
+        /* here we find the parent thread so we can notify load result */
         struct list_elem *ce;
         for (ce = list_begin (&t->children);
              ce != list_end (&t->children);
@@ -160,7 +155,7 @@ start_process (void *file_name_)
   }
   done_signal:
 
-  if (!success)
+  if (!success) 
     thread_exit ();
 
   /* Start the user process by simulating a return from an
@@ -189,7 +184,6 @@ process_wait (tid_t child_tid)
   struct list_elem *e;
   struct child_info *info = NULL;
 
-
   for (e = list_begin (&cur->children);
        e != list_end (&cur->children);
        e = list_next (e))
@@ -211,8 +205,6 @@ process_wait (tid_t child_tid)
     }
 
   int status = info->exit_status;
-
-
   list_remove (&info->elem);
   free (info);
 
@@ -226,8 +218,7 @@ process_exit (void)
   struct thread *cur = thread_current ();
   uint32_t *pd;
   struct list_elem *e;
-
-
+  int i;
   printf ("%s: exit(%d)\n", cur->name, cur->exit_status);
 
 
@@ -238,8 +229,6 @@ process_exit (void)
       cur->exec_file = NULL;
     }
 
-
-  int i;
   for (i = 2; i < MAX_OPEN_FILES; i++)
     {
       if (cur->fd_table[i] != NULL)
@@ -251,14 +240,14 @@ process_exit (void)
 
 
   e = list_begin (&cur->children);
-  while (e != list_end (&cur->children))
+  for (e = list_begin (&cur->children);
+       e != list_end (&cur->children);)
     {
       struct child_info *ci = list_entry (e, struct child_info, elem);
       e = list_next (e);
       list_remove (&ci->elem);
       free (ci);
     }
-
 
   if (cur->my_info != NULL)
     {
@@ -628,13 +617,10 @@ setup_stack (void **esp, char *file_name)
       return false;
     }
 
-
   char *cmd = palloc_get_page (0);
   if (cmd == NULL)
     return false;
   strlcpy (cmd, file_name, PGSIZE);
-
-
   char *token, *save_ptr;
   int argc = 0;
   char *tmp = palloc_get_page (0);
@@ -649,8 +635,6 @@ setup_stack (void **esp, char *file_name)
        token = strtok_r (NULL, " ", &save_ptr))
     argc++;
   palloc_free_page (tmp);
-
-
   char **argv = malloc ((argc + 1) * sizeof (char *));
   if (argv == NULL)
     {
@@ -659,8 +643,6 @@ setup_stack (void **esp, char *file_name)
     }
 
   *esp = PHYS_BASE;
-
-
   int i = 0;
   for (token = strtok_r (cmd, " ", &save_ptr);
        token != NULL;
@@ -672,31 +654,21 @@ setup_stack (void **esp, char *file_name)
       argv[i++] = *esp;
     }
   argv[argc] = NULL;
-
-
   *esp = (void *) ((uintptr_t) *esp & ~3);
-
-
   *esp -= sizeof (char *);
   *(char **) *esp = NULL;
-
   for (i = argc - 1; i >= 0; i--)
     {
       *esp -= sizeof (char *);
       *(char **) *esp = argv[i];
     }
-
   char **argv_start = *esp;
   *esp -= sizeof (char **);
   *(char ***) *esp = argv_start;
-
   *esp -= sizeof (int);
   *(int *) *esp = argc;
-
-
   *esp -= sizeof (void *);
   *(void **) *esp = NULL;
-
   free (argv);
   palloc_free_page (cmd);
   return true;
@@ -721,3 +693,4 @@ install_page (void *upage, void *kpage, bool writable)
   return (pagedir_get_page (t->pagedir, upage) == NULL
           && pagedir_set_page (t->pagedir, upage, kpage, writable));
 }
+
