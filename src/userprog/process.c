@@ -34,6 +34,8 @@ process_execute (const char *file_name)
   char *save_ptr;
   char *prog_name;
   tid_t tid;
+  struct child_info *info;
+  struct thread *cur = thread_current ();
 
   /* Make a copy of FILE_NAME.
      Otherwise there's a race between the caller and load(). */
@@ -41,6 +43,7 @@ process_execute (const char *file_name)
   if (fn_copy == NULL)
     return TID_ERROR;
 
+  /* Create a new thread to execute FILE_NAME. */
   fn_copy2 = palloc_get_page (0);
   if (fn_copy2 == NULL)
     {
@@ -51,8 +54,19 @@ process_execute (const char *file_name)
   strlcpy (fn_copy, file_name, PGSIZE);
   strlcpy (fn_copy2, file_name, PGSIZE);
 
-  /* Extract just the program name for the thread name. */
   prog_name = strtok_r (fn_copy2, " ", &save_ptr);
+
+  /* Allocate child_info before spawning so the child can find it. */
+  info = malloc (sizeof (struct child_info));
+  if (info == NULL)
+    {
+      palloc_free_page (fn_copy);
+      palloc_free_page (fn_copy2);
+      return TID_ERROR;
+    }
+  info->exit_status = -1;
+  info->has_exited = false;
+  sema_init (&info->wait_sema, 0);
 
   /* Create a new thread to execute FILE_NAME. */
   tid = thread_create (prog_name, PRI_DEFAULT, start_process, fn_copy);
@@ -60,7 +74,39 @@ process_execute (const char *file_name)
   palloc_free_page (fn_copy2);
 
   if (tid == TID_ERROR)
-    palloc_free_page (fn_copy);
+    {
+      palloc_free_page (fn_copy);
+      free (info);
+      return TID_ERROR;
+    }
+
+  /* Register child and hand the info struct to the child thread. */
+  info->tid = tid;
+  list_push_back (&cur->children, &info->elem);
+
+  struct thread *child = NULL;
+  struct list_elem *e;
+  enum intr_level old_level = intr_disable ();
+  struct list *all_list = thread_get_all_list ();
+  for (e = list_begin (all_list); e != list_end (all_list);
+       e = list_next (e))
+    {
+      struct thread *t = list_entry (e, struct thread, allelem);
+      if (t->tid == tid)
+        {
+          child = t;
+          break;
+        }
+    }
+  if (child != NULL)
+    child->my_info = info;
+  intr_set_level (old_level);
+
+  /* Wait until child signals load successfully */
+  sema_down (&cur->load_sema);
+
+  if (!cur->load_success)
+    return TID_ERROR;
 
   return tid;
 }
@@ -73,6 +119,7 @@ start_process (void *file_name_)
   char *file_name = file_name_;
   struct intr_frame if_;
   bool success;
+  struct thread *cur = thread_current ();
 
   /* Initialize interrupt frame and load executable. */
   memset (&if_, 0, sizeof if_);
@@ -83,7 +130,37 @@ start_process (void *file_name_)
 
   /* If load failed, quit. */
   palloc_free_page (file_name);
-  if (!success) 
+
+  /* Signal parent with load result by walking all_list to find it. */
+  {
+    struct list_elem *e;
+    enum intr_level old = intr_disable ();
+    struct list *all_list = thread_get_all_list ();
+    for (e = list_begin (all_list); e != list_end (all_list);
+         e = list_next (e))
+      {
+        struct thread *t = list_entry (e, struct thread, allelem);
+        /* Check if this thread is the parent of cur. */
+        struct list_elem *ce;
+        for (ce = list_begin (&t->children);
+             ce != list_end (&t->children);
+             ce = list_next (ce))
+          {
+            struct child_info *ci = list_entry (ce, struct child_info, elem);
+            if (ci->tid == cur->tid)
+              {
+                t->load_success = success;
+                intr_set_level (old);
+                sema_up (&t->load_sema);
+                goto done_signal;
+              }
+          }
+      }
+    intr_set_level (old);
+  }
+  done_signal:
+
+  if (!success)
     thread_exit ();
 
   /* Start the user process by simulating a return from an
@@ -96,18 +173,50 @@ start_process (void *file_name_)
   NOT_REACHED ();
 }
 
-/* Waits for thread TID to die and returns its exit status.
-   For now, loop forever so that the initial process is not
-   killed before child processes get to run.  We will implement
-   a real wait in the next commit. */
+/* Waits for thread TID to die and returns its exit status.  If
+   it was terminated by the kernel (i.e. killed due to an
+   exception), returns -1.  If TID is invalid or if it was not a
+   child of the calling process, or if process_wait() has already
+   been successfully called for the given TID, returns -1
+   immediately, without waiting.
+
+   This function will be implemented in problem 2-2.  For now, it
+   does nothing. */
 int
-process_wait (tid_t child_tid UNUSED) 
+process_wait (tid_t child_tid)
 {
-  /* Temporary: spin forever so Pintos doesn't shut down early.
-     Real wait/exit synchronization will be added later. */
-  while (1)
-    ;
-  return -1;
+  struct thread *cur = thread_current ();
+  struct list_elem *e;
+  struct child_info *info = NULL;
+
+
+  for (e = list_begin (&cur->children);
+       e != list_end (&cur->children);
+       e = list_next (e))
+    {
+      struct child_info *ci = list_entry (e, struct child_info, elem);
+      if (ci->tid == child_tid)
+        {
+          info = ci;
+          break;
+        }
+    }
+
+  if (info == NULL)
+    return -1;
+
+  if (!info->has_exited)
+    {
+      sema_down (&info->wait_sema);
+    }
+
+  int status = info->exit_status;
+
+
+  list_remove (&info->elem);
+  free (info);
+
+  return status;
 }
 
 /* Free the current process's resources. */
@@ -116,9 +225,48 @@ process_exit (void)
 {
   struct thread *cur = thread_current ();
   uint32_t *pd;
+  struct list_elem *e;
 
-  /* Print termination message as required by the spec. */
+
   printf ("%s: exit(%d)\n", cur->name, cur->exit_status);
+
+
+  if (cur->exec_file != NULL)
+    {
+      file_allow_write (cur->exec_file);
+      file_close (cur->exec_file);
+      cur->exec_file = NULL;
+    }
+
+
+  int i;
+  for (i = 2; i < MAX_OPEN_FILES; i++)
+    {
+      if (cur->fd_table[i] != NULL)
+        {
+          file_close (cur->fd_table[i]);
+          cur->fd_table[i] = NULL;
+        }
+    }
+
+
+  e = list_begin (&cur->children);
+  while (e != list_end (&cur->children))
+    {
+      struct child_info *ci = list_entry (e, struct child_info, elem);
+      e = list_next (e);
+      list_remove (&ci->elem);
+      free (ci);
+    }
+
+
+  if (cur->my_info != NULL)
+    {
+      cur->my_info->exit_status = cur->exit_status;
+      cur->my_info->has_exited = true;
+      sema_up (&cur->my_info->wait_sema);
+
+    }
 
   /* Destroy the current process's page directory and switch back
      to the kernel-only page directory. */
@@ -218,7 +366,7 @@ struct Elf32_Phdr
 #define PF_W 2          /* Writable. */
 #define PF_R 4          /* Readable. */
 
-static bool setup_stack (void **esp, const char *file_name);
+static bool setup_stack (void **esp, char *file_name);
 static bool validate_segment (const struct Elf32_Phdr *, struct file *);
 static bool load_segment (struct file *file, off_t ofs, uint8_t *upage,
                           uint32_t read_bytes, uint32_t zero_bytes,
@@ -260,6 +408,8 @@ load (const char *file_name, void (**eip) (void), void **esp)
       printf ("load: %s: open failed\n", prog);
       goto done; 
     }
+  file_deny_write (file);
+  t->exec_file = file;
 
   /* Read and verify executable header. */
   if (file_read (file, &ehdr, sizeof ehdr) != sizeof ehdr
@@ -333,8 +483,8 @@ load (const char *file_name, void (**eip) (void), void **esp)
         }
     }
 
-  /* Set up stack with argument passing. */
-  if (!setup_stack (esp, file_name))
+  /* Set up stack. */
+  if (!setup_stack (esp, (char *) file_name))
     goto done;
 
   /* Start address. */
@@ -345,12 +495,15 @@ load (const char *file_name, void (**eip) (void), void **esp)
  done:
   palloc_free_page (cmd_copy);
   /* We arrive here whether the load is successful or not. */
-  if (!success && file != NULL)
+  if (!success && file != NULL && file != t->exec_file)
     file_close (file);
   return success;
 }
 
+
 /* load() helpers. */
+
+/* static bool install_page (void *upage, void *kpage, bool writable); */
 
 /* Checks whether PHDR describes a valid, loadable segment in
    FILE and returns true if so, false otherwise. */
@@ -459,7 +612,7 @@ load_segment (struct file *file, off_t ofs, uint8_t *upage,
 /* Create a minimal stack by mapping a zeroed page at the top of
    user virtual memory. */
 static bool
-setup_stack (void **esp, const char *file_name)
+setup_stack (void **esp, char *file_name)
 {
   uint8_t *kpage;
   bool success = false;
@@ -475,10 +628,12 @@ setup_stack (void **esp, const char *file_name)
       return false;
     }
 
+
   char *cmd = palloc_get_page (0);
   if (cmd == NULL)
     return false;
   strlcpy (cmd, file_name, PGSIZE);
+
 
   char *token, *save_ptr;
   int argc = 0;
@@ -495,6 +650,7 @@ setup_stack (void **esp, const char *file_name)
     argc++;
   palloc_free_page (tmp);
 
+
   char **argv = malloc ((argc + 1) * sizeof (char *));
   if (argv == NULL)
     {
@@ -510,7 +666,7 @@ setup_stack (void **esp, const char *file_name)
        token != NULL;
        token = strtok_r (NULL, " ", &save_ptr))
     {
-      size_t len = strlen (token) + 1;
+      size_t len = strlen (token) + 1;   /* include null terminator */
       *esp -= len;
       memcpy (*esp, token, len);
       argv[i++] = *esp;
@@ -530,7 +686,6 @@ setup_stack (void **esp, const char *file_name)
       *(char **) *esp = argv[i];
     }
 
-
   char **argv_start = *esp;
   *esp -= sizeof (char **);
   *(char ***) *esp = argv_start;
@@ -538,8 +693,9 @@ setup_stack (void **esp, const char *file_name)
   *esp -= sizeof (int);
   *(int *) *esp = argc;
 
+
   *esp -= sizeof (void *);
-  *(void **) *esp = NULL;   /* fake return address */
+  *(void **) *esp = NULL;
 
   free (argv);
   palloc_free_page (cmd);

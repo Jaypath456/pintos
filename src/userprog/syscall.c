@@ -4,15 +4,21 @@
 #include "threads/interrupt.h"
 #include "threads/thread.h"
 #include "threads/vaddr.h"
+#include "threads/synch.h"
 #include "userprog/pagedir.h"
 #include "userprog/process.h"
+#include "filesys/filesys.h"
+#include "filesys/file.h"
 #include "devices/shutdown.h"
+#include "devices/input.h"
 
 static void syscall_handler (struct intr_frame *);
+static struct lock fs_lock;
 
 void
 syscall_init (void)
 {
+  lock_init (&fs_lock);
   intr_register_int (0x30, 3, INTR_ON, syscall_handler, "syscall");
 }
 
@@ -33,6 +39,21 @@ check_buf (const void *ptr, unsigned size)
   return true;
 }
 
+static bool
+check_str (const char *str)
+{
+  if (!is_valid (str))
+    return false;
+  while (true)
+    {
+      if (!is_valid (str))
+        return false;
+      if (*str == '\0')
+        return true;
+      str++;
+    }
+}
+
 static void
 bad_exit (void)
 {
@@ -49,10 +70,32 @@ get_arg (const void *esp, int n)
   return *((uint32_t *) esp + n);
 }
 
+static int
+fd_alloc (struct file *f)
+{
+  struct thread *t = thread_current ();
+  if (t->next_fd >= MAX_OPEN_FILES)
+    return -1;
+  int fd = t->next_fd;
+  t->fd_table[fd] = f;
+  t->next_fd++;
+  while (t->next_fd < MAX_OPEN_FILES && t->fd_table[t->next_fd] != NULL)
+    t->next_fd++;
+  return fd;
+}
+
+static struct file *
+fd_get (int fd)
+{
+  struct thread *t = thread_current ();
+  if (fd < 2 || fd >= MAX_OPEN_FILES)
+    return NULL;
+  return t->fd_table[fd];
+}
+
 static void
 syscall_handler (struct intr_frame *f)
 {
-
   if (!check_buf (f->esp, 4))
     bad_exit ();
 
@@ -69,6 +112,88 @@ syscall_handler (struct intr_frame *f)
       thread_exit ();
       break;
 
+    case SYS_EXEC:
+      {
+        const char *cmd = (const char *) get_arg (f->esp, 1);
+        if (!check_str (cmd))
+          bad_exit ();
+        f->eax = process_execute (cmd);
+        break;
+      }
+
+    case SYS_WAIT:
+      f->eax = process_wait ((tid_t) get_arg (f->esp, 1));
+      break;
+
+    case SYS_CREATE:
+      {
+        const char *name = (const char *) get_arg (f->esp, 1);
+        unsigned size = get_arg (f->esp, 2);
+        if (!check_str (name))
+          bad_exit ();
+        lock_acquire (&fs_lock);
+        f->eax = filesys_create (name, size);
+        lock_release (&fs_lock);
+        break;
+      }
+
+    case SYS_REMOVE:
+      {
+        const char *name = (const char *) get_arg (f->esp, 1);
+        if (!check_str (name))
+          bad_exit ();
+        lock_acquire (&fs_lock);
+        f->eax = filesys_remove (name);
+        lock_release (&fs_lock);
+        break;
+      }
+
+    case SYS_OPEN:
+      {
+        const char *name = (const char *) get_arg (f->esp, 1);
+        if (!check_str (name))
+          bad_exit ();
+        lock_acquire (&fs_lock);
+        struct file *file = filesys_open (name);
+        lock_release (&fs_lock);
+        if (file == NULL) { f->eax = -1; break; }
+        int fd = fd_alloc (file);
+        if (fd == -1) { file_close (file); f->eax = -1; break; }
+        f->eax = fd;
+        break;
+      }
+
+    case SYS_FILESIZE:
+      {
+        lock_acquire (&fs_lock);
+        struct file *file = fd_get ((int) get_arg (f->esp, 1));
+        f->eax = file ? file_length (file) : -1;
+        lock_release (&fs_lock);
+        break;
+      }
+
+    case SYS_READ:
+      {
+        int fd = (int) get_arg (f->esp, 1);
+        void *buf = (void *) get_arg (f->esp, 2);
+        unsigned size = get_arg (f->esp, 3);
+        if (!check_buf (buf, size))
+          bad_exit ();
+        if (fd == 0)
+          {
+            unsigned i;
+            for (i = 0; i < size; i++)
+              ((uint8_t *) buf)[i] = input_getc ();
+            f->eax = size;
+            break;
+          }
+        lock_acquire (&fs_lock);
+        struct file *file = fd_get (fd);
+        f->eax = file ? file_read (file, buf, size) : -1;
+        lock_release (&fs_lock);
+        break;
+      }
+
     case SYS_WRITE:
       {
         int fd = (int) get_arg (f->esp, 1);
@@ -76,21 +201,54 @@ syscall_handler (struct intr_frame *f)
         unsigned size = get_arg (f->esp, 3);
         if (!check_buf (buf, size))
           bad_exit ();
-        /* For now only support writing to stdout (fd 1). */
         if (fd == 1)
           {
             putbuf (buf, size);
             f->eax = size;
+            break;
           }
-        else
-          {
-            f->eax = -1;
-          }
+        lock_acquire (&fs_lock);
+        struct file *file = fd_get (fd);
+        f->eax = file ? file_write (file, buf, size) : -1;
+        lock_release (&fs_lock);
+        break;
+      }
+
+    case SYS_SEEK:
+      {
+        lock_acquire (&fs_lock);
+        struct file *file = fd_get ((int) get_arg (f->esp, 1));
+        if (file)
+          file_seek (file, get_arg (f->esp, 2));
+        lock_release (&fs_lock);
+        break;
+      }
+
+    case SYS_TELL:
+      {
+        lock_acquire (&fs_lock);
+        struct file *file = fd_get ((int) get_arg (f->esp, 1));
+        f->eax = file ? file_tell (file) : 0;
+        lock_release (&fs_lock);
+        break;
+      }
+
+    case SYS_CLOSE:
+      {
+        int fd = (int) get_arg (f->esp, 1);
+        struct thread *t = thread_current ();
+        if (fd < 2 || fd >= MAX_OPEN_FILES || t->fd_table[fd] == NULL)
+          break;
+        lock_acquire (&fs_lock);
+        file_close (t->fd_table[fd]);
+        lock_release (&fs_lock);
+        t->fd_table[fd] = NULL;
+        if (fd < t->next_fd)
+          t->next_fd = fd;
         break;
       }
 
     default:
-
       bad_exit ();
     }
 }
